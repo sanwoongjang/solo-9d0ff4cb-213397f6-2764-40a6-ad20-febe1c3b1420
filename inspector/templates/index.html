@@ -39,6 +39,13 @@
     .pill.error { background: #ffe3e3; color: #862e2e; }
     .pill.running { background: #fff3bf; color: #7a4f01; }
     .pill.pending { background: #e7f5ff; color: #1864ab; }
+    .pill.waiting { background: #ffe8cc; color: #a34f00; }
+    .pill.passed { background: #d3f9d8; color: #1b4332; }
+    .pill.failed { background: #ffe3e3; color: #862e2e; }
+    .pill.interrupted { background: #e4e7eb; color: #3e4c59; }
+    .banner { background: #ffe8cc; border: 1px solid #ffb066; color: #7a3b00;
+              border-radius: 8px; padding: 12px 16px; font-size: 14px; }
+    .banner strong { display: block; margin-bottom: 4px; }
     .muted { color: #829ab1; font-size: 12px; }
     code { background: #f0f4f8; padding: 1px 5px; border-radius: 4px; }
   </style>
@@ -79,8 +86,87 @@
     </form>
     <p class="muted" style="margin-bottom:0">
       春季跳时跳过的时刻顺延到跳时后第一个有效分钟；秋季重复的时刻取第一次出现。
-      读盘期间修改时刻不会打断正在进行的巡检，仅影响尚未开始的计划。
+      读盘期间或到点等候试写清理期间修改时刻不会打断当前的巡检，仅影响尚未开始的计划。
     </p>
+  </section>
+
+  <section class="card">
+    <h2>上线前试写（一次一场）</h2>
+    {% if st.sampling_blocked %}
+      <div class="banner" style="margin-bottom:12px">
+        <strong>日常巡检暂缓采样</strong>
+        {{ st.sampling_block_reason }}
+        {% if not st.trial_active %}
+          <form method="post" action="{{ url_for('trial_cleanup') }}"
+                style="margin-top:8px">
+            <button class="secondary" type="submit">重试清理残留</button>
+          </form>
+        {% endif %}
+      </div>
+    {% endif %}
+
+    <dl>
+      <dt>试写目录</dt>
+      <dd><code>{{ st.trial_dir }}</code>（在被巡检的卷上实写
+        {{ "%.1f"|format(st.trial_bytes / 1048576) }} MiB）</dd>
+      <dt>当前状态</dt>
+      <dd>
+        {% if st.trial_active %}
+          <span class="pill running">试写中</span>
+          {{ st.trial_step }}
+        {% elif st.trial_residue %}
+          <span class="pill waiting">有残留</span> 试写临时文件仍占用磁盘
+        {% else %}
+          <span class="pill pending">空闲</span> 无试写、无残留
+        {% endif %}
+      </dd>
+      {% if trial_view %}
+        <dt>最近一次试写</dt>
+        <dd>
+          <span class="pill {{ trial_view.status }}">
+            {% if trial_view.status == 'passed' %}通过
+            {% elif trial_view.status == 'failed' %}失败
+            {% elif trial_view.status == 'running' %}进行中
+            {% elif trial_view.status == 'interrupted' %}被重启中断
+            {% else %}{{ trial_view.status }}{% endif %}
+          </span>
+          {% if trial_view.status == 'passed' %}
+            {{ "%.2f"|format(trial_view.duration_seconds or 0) }} 秒，
+            实写 {{ "{:,}".format(trial_view.bytes or 0) }} bytes，
+            已刷盘并清理
+          {% elif trial_view.failed_step %}
+            出错环节：<strong>{{ trial_view.step_label or trial_view.failed_step }}</strong>
+          {% endif %}
+        </dd>
+        {% if trial_view.error %}
+          <dt>失败原因</dt><dd>{{ trial_view.error }}</dd>
+        {% endif %}
+        {% if trial_view.cleanup_error %}
+          <dt>清理残留失败</dt><dd>{{ trial_view.cleanup_error }}</dd>
+        {% endif %}
+        {% if trial_view.finished_local %}
+          <dt>完成时间</dt><dd>{{ trial_view.finished_local }}</dd>
+        {% endif %}
+      {% endif %}
+    </dl>
+
+    <form method="post" action="{{ url_for('trial_write') }}" style="margin-top:12px">
+      <button type="submit" {% if st.trial_active or st.reading %}disabled{% endif %}>
+        开始试写
+      </button>
+      <span class="muted">
+        写入 → fsync → 校验 → 删除并刷目录，全部成功才算通过；
+        试写占盘期间到点的巡检会等清理完成后再采样。
+      </span>
+    </form>
+
+    {% if st.startup_cleanup and (st.startup_cleanup.interrupted_records or st.startup_cleanup.removed or st.startup_cleanup.remaining) %}
+      <p class="muted" style="margin-bottom:0">
+        本次启动清理：中断记录 {{ st.startup_cleanup.interrupted_records }} 条，
+        删除残留 {{ st.startup_cleanup.removed }} 项
+        {% if st.startup_cleanup.remaining %}，仍有 {{ st.startup_cleanup.remaining|length }} 项未清掉{% endif %}。
+      </p>
+    {% endif %}
   </section>
 
   <section class="card">
@@ -90,13 +176,19 @@
         <dt>计划时刻（当地）</dt>
         <dd>{{ plan_view.planned_local }}
           <span class="pill {{ plan_view.status }}">
-            {% if st.reading %}读盘中{% else %}
+            {% if st.reading %}读盘中{% elif plan_view.status == 'waiting' %}等候试写清理{% else %}
               {{ {'pending':'待执行','running':'执行中','done':'已完成','error':'读盘失败'}.get(plan_view.status, plan_view.status) }}
             {% endif %}
           </span>
         </dd>
         <dt>DST 处理</dt><dd>{{ plan_view.dst_label }}</dd>
         <dt>设置的 HH:MM</dt><dd>{{ plan_view.check_time }}</dd>
+        {% if plan_view.status == 'waiting' %}
+          <dt>暂缓原因</dt>
+          <dd>{{ st.sampling_block_reason }}
+            <span class="muted">清理完成后仍按原计划时间（{{ plan_view.check_time }}）读盘。</span>
+          </dd>
+        {% endif %}
       </dl>
     {% else %}
       <p class="muted">当天计划尚未生成。</p>
@@ -130,6 +222,43 @@
       <input type="number" step="any" name="seconds" placeholder="推进秒数" required>
       <button type="submit">推进时钟</button>
     </form>
+  </section>
+
+  <section class="card">
+    <h2>试写记录（最近 10 次）</h2>
+    {% if trial_history %}
+      <table>
+        <thead><tr><th>状态</th><th>开始时间（当地）</th><th>耗时 / 实写</th><th>出错环节 / 原因</th></tr></thead>
+        <tbody>
+        {% for t in trial_history %}
+          <tr>
+            <td>
+              <span class="pill {{ t.status }}">
+                {% if t.status == 'passed' %}通过
+                {% elif t.status == 'failed' %}失败
+                {% elif t.status == 'running' %}进行中
+                {% elif t.status == 'interrupted' %}被重启中断
+                {% else %}{{ t.status }}{% endif %}
+              </span>
+            </td>
+            <td>{{ t.started_local }}</td>
+            <td>
+              {% if t.duration_seconds is not none %}{{ "%.2f"|format(t.duration_seconds) }} 秒{% endif %}
+              {% if t.bytes is not none %}/ {{ "{:,}".format(t.bytes) }} bytes{% endif %}
+            </td>
+            <td>
+              {% if t.failed_step %}{{ t.step_label or t.failed_step }}：{% endif %}
+              {{ t.error or "" }}
+              {% if t.cleanup_error %}<div class="muted">清理残留失败：{{ t.cleanup_error }}</div>{% endif %}
+              {% if not t.error and not t.failed_step %}—{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="muted">还没有试写记录。</p>
+    {% endif %}
   </section>
 
   <section class="card">

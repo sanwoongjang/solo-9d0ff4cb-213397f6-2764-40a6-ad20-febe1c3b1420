@@ -19,7 +19,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY inspector ./inspector
 COPY wsgi.py ./
 
-RUN mkdir -p /data /volume
+RUN mkdir -p /data /volume \
+    && printf '演示服务卷：试写会在此卷的 .volume-inspector-trial/ 下写入 8 MiB 临时文件并在完成后删除。\n' \
+       > /volume/README.demo-volume.txt
 VOLUME ["/data", "/volume"]
 
 EXPOSE 8000

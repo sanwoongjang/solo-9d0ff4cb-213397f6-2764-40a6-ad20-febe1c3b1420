@@ -11,13 +11,22 @@ services:
       DB_PATH: /data/inspector.db
       # 读盘延迟秒数，便于演练“读盘期间修改时刻”；生产可设 0
       READ_DELAY_SECONDS: "3"
+      # 试写每写 1 MiB 后停顿，便于在首页看到“试写中”的进行过程；生产可设 0
+      TRIAL_CHUNK_DELAY_SECONDS: "0.15"
       POLL_INTERVAL_SECONDS: "1"
       TZ: America/New_York
     volumes:
       - inspector-data:/data
-      # 把宿主机根目录以只读方式挂成“服务卷”，也可换成命名卷
-      - /:/volume:ro
+      # 可写的演示卷：首启由镜像初始化一个占位文件，试写与巡检都在此卷上
+      - inspector-volume:/volume
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/').read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
 volumes:
   inspector-data:
+  inspector-volume:

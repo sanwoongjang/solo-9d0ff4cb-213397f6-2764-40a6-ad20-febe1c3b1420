@@ -9,6 +9,7 @@ from flask import Flask, flash, redirect, render_template, request, url_for
 from . import timeutil
 from .scheduler import Scheduler, default_disk_reader
 from .storage import Storage
+from .trialwrite import STEP_LABELS, TrialWriter
 
 
 def create_app(db_path: str | None = None,
@@ -22,13 +23,20 @@ def create_app(db_path: str | None = None,
         volume = os.environ.get("VOLUME_PATH", "/volume")
         read_delay = float(os.environ.get("READ_DELAY_SECONDS", "0"))
         poll = float(os.environ.get("POLL_INTERVAL_SECONDS", "1"))
+        # 可选：拉长试写分块写入，方便在网页上看到“试写中”的阶段。
+        trial_chunk_delay = float(
+            os.environ.get("TRIAL_CHUNK_DELAY_SECONDS", "0")
+        )
         scheduler = Scheduler(
             storage=storage,
             volume_path=volume,
             disk_reader=default_disk_reader,
             read_delay=read_delay,
             poll_interval=poll,
+            trial_writer=TrialWriter(volume, chunk_delay=trial_chunk_delay),
         )
+        # 自建调度器时先做启动清理；注入的调度器由调用方决定何时 recover。
+        scheduler.recover()
     app.scheduler = scheduler  # type: ignore[attr-defined]
 
     def _trigger():
@@ -79,6 +87,27 @@ def create_app(db_path: str | None = None,
         _trigger()
         return redirect(url_for("index"))
 
+    @app.post("/trial-write")
+    def trial_write():
+        started, message = scheduler.start_trial_write()
+        flash(message, "ok" if started else "error")
+        _trigger()
+        return redirect(url_for("index"))
+
+    @app.post("/trial-write/cleanup")
+    def trial_cleanup():
+        outcome = scheduler.retry_residue_cleanup()
+        flash(outcome["message"], "ok" if outcome["ok"] else "error")
+        _trigger()
+        return redirect(url_for("index"))
+
+    def _local_time(value):
+        if not value:
+            return None
+        return timeutil.from_iso(value).astimezone(
+            timeutil.NY_TZ
+        ).strftime("%Y-%m-%d %H:%M:%S %Z%z")
+
     @app.get("/")
     def index():
         st = scheduler.status()
@@ -107,11 +136,29 @@ def create_app(db_path: str | None = None,
                 r["planned_utc"]
             ).astimezone(timeutil.NY_TZ).strftime("%Y-%m-%d %H:%M:%S %Z%z")
             result_view = r
+        trial_view = None
+        if st["trial"]:
+            t = dict(st["trial"])
+            t["started_local"] = _local_time(t["started_utc"])
+            t["finished_local"] = _local_time(t["finished_utc"])
+            trial_view = t
+        trial_history = []
+        for row in st["trial_history"]:
+            item = dict(row)
+            item["started_local"] = _local_time(item["started_utc"])
+            item["finished_local"] = _local_time(item["finished_utc"])
+            item["step_label"] = STEP_LABELS.get(
+                item["failed_step"] or "", item["failed_step"]
+            )
+            trial_history.append(item)
         return render_template(
             "index.html",
             st=st,
             plan_view=plan_view,
             result_view=result_view,
+            trial_view=trial_view,
+            trial_history=trial_history,
+            step_labels=STEP_LABELS,
         )
 
     return app

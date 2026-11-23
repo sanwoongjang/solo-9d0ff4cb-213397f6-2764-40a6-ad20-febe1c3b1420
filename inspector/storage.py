@@ -1,11 +1,12 @@
-"""SQLite 持久层：设置、当日计划、巡检结果。
+"""SQLite 持久层：设置、当日计划、巡检结果、试写记录。
 
-所有写操作在同一把进程锁内完成（配合 scheduler 的 RLock），
-SQLite 自身打开 check_same_thread=False 以便调度线程与 Web 线程共用。
+所有读写都在同一把进程内 RLock 中完成（配合 scheduler 的 RLock），
+SQLite 自身打开 check_same_thread=False 以便调度线程、Web 线程与试写线程共用。
 """
 from __future__ import annotations
 
 import sqlite3
+import threading
 from typing import Optional
 
 SCHEMA = """
@@ -18,7 +19,7 @@ CREATE TABLE IF NOT EXISTS plans (
     check_time   TEXT NOT NULL,      -- 当时使用的 HH:MM
     planned_utc  TEXT NOT NULL,      -- 计划绝对时间（UTC ISO）
     dst_note     TEXT NOT NULL,      -- normal / gap_deferred / ambiguous_first
-    status       TEXT NOT NULL,      -- pending / running / done / error
+    status       TEXT NOT NULL,      -- pending / waiting / running / done / error
     started_utc  TEXT,
     finished_utc TEXT
 );
@@ -31,6 +32,17 @@ CREATE TABLE IF NOT EXISTS results (
     available_bytes INTEGER,         -- 成功时填写
     error          TEXT              -- 失败时填写
 );
+CREATE TABLE IF NOT EXISTS trial_writes (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    status           TEXT NOT NULL,  -- running / passed / failed / interrupted / busy
+    started_utc      TEXT NOT NULL,
+    finished_utc     TEXT,
+    bytes            INTEGER,
+    duration_seconds REAL,
+    failed_step      TEXT,           -- 失败环节（见 trialwrite.STEP_LABELS）
+    error            TEXT,           -- 失败原因（异常类型与内容）
+    cleanup_error    TEXT            -- 失败后临时文件清理不掉的残留原因
+);
 """
 
 DEFAULT_CHECK_TIME = "09:00"
@@ -39,67 +51,85 @@ DEFAULT_CHECK_TIME = "09:00"
 class Storage:
     def __init__(self, path: str):
         self.path = path
+        self._lock = threading.RLock()
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(SCHEMA)
-        self.conn.commit()
-        if self.get_setting("check_time") is None:
-            self.set_setting("check_time", DEFAULT_CHECK_TIME)
-        if self.get_setting("clock_offset_seconds") is None:
-            self.set_setting("clock_offset_seconds", "0")
+        with self._lock:
+            self.conn.executescript(SCHEMA)
+            self.conn.commit()
+            if self.get_setting("check_time") is None:
+                self.set_setting("check_time", DEFAULT_CHECK_TIME)
+            if self.get_setting("clock_offset_seconds") is None:
+                self.set_setting("clock_offset_seconds", "0")
 
     # ---- settings -------------------------------------------------------
     def get_setting(self, key: str) -> Optional[str]:
-        row = self.conn.execute(
-            "SELECT value FROM settings WHERE key=?", (key,)
-        ).fetchone()
-        return row["value"] if row else None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM settings WHERE key=?", (key,)
+            ).fetchone()
+            return row["value"] if row else None
 
     def set_setting(self, key: str, value: str) -> None:
-        self.conn.execute(
-            "INSERT INTO settings(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, str(value)),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+            self.conn.commit()
 
     # ---- plans ----------------------------------------------------------
     def get_plan(self, local_date: str):
-        row = self.conn.execute(
-            "SELECT * FROM plans WHERE local_date=?", (local_date,)
-        ).fetchone()
-        return dict(row) if row else None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM plans WHERE local_date=?", (local_date,)
+            ).fetchone()
+            return dict(row) if row else None
 
     def upsert_plan(self, local_date: str, check_time: str, planned_utc: str,
                     dst_note: str, status: str = "pending",
                     started_utc: Optional[str] = None,
                     finished_utc: Optional[str] = None) -> None:
-        self.conn.execute(
-            "INSERT INTO plans(local_date, check_time, planned_utc, dst_note,"
-            " status, started_utc, finished_utc) VALUES(?,?,?,?,?,?,?) "
-            "ON CONFLICT(local_date) DO UPDATE SET "
-            "check_time=excluded.check_time, planned_utc=excluded.planned_utc, "
-            "dst_note=excluded.dst_note, status=excluded.status, "
-            "started_utc=excluded.started_utc, finished_utc=excluded.finished_utc",
-            (local_date, check_time, planned_utc, dst_note, status,
-             started_utc, finished_utc),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO plans(local_date, check_time, planned_utc, dst_note,"
+                " status, started_utc, finished_utc) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(local_date) DO UPDATE SET "
+                "check_time=excluded.check_time, planned_utc=excluded.planned_utc, "
+                "dst_note=excluded.dst_note, status=excluded.status, "
+                "started_utc=excluded.started_utc, finished_utc=excluded.finished_utc",
+                (local_date, check_time, planned_utc, dst_note, status,
+                 started_utc, finished_utc),
+            )
+            self.conn.commit()
+
+    def mark_waiting(self, local_date: str) -> None:
+        """到点但因试写占盘/残留未清而暂缓取样，保留原计划时间。"""
+        with self._lock:
+            self.conn.execute(
+                "UPDATE plans SET status='waiting' WHERE local_date=?",
+                (local_date,),
+            )
+            self.conn.commit()
 
     def mark_running(self, local_date: str, started_utc: str) -> None:
-        self.conn.execute(
-            "UPDATE plans SET status='running', started_utc=? WHERE local_date=?",
-            (started_utc, local_date),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "UPDATE plans SET status='running', started_utc=?"
+                " WHERE local_date=?",
+                (started_utc, local_date),
+            )
+            self.conn.commit()
 
     def mark_finished(self, local_date: str, status: str,
                       finished_utc: str) -> None:
-        self.conn.execute(
-            "UPDATE plans SET status=?, finished_utc=? WHERE local_date=?",
-            (status, finished_utc, local_date),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "UPDATE plans SET status=?, finished_utc=? WHERE local_date=?",
+                (status, finished_utc, local_date),
+            )
+            self.conn.commit()
 
     # ---- results --------------------------------------------------------
     def save_result(self, local_date: str, check_time: str,
@@ -108,26 +138,80 @@ class Storage:
                     available_bytes: Optional[int],
                     error: Optional[str]) -> None:
         # INSERT OR REPLACE：同一当地日期始终只保留一份结果。
-        self.conn.execute(
-            "INSERT OR REPLACE INTO results(local_date, check_time, planned_utc,"
-            " started_utc, finished_utc, available_bytes, error) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (local_date, check_time, planned_utc, started_utc, finished_utc,
-             available_bytes, error),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO results(local_date, check_time, planned_utc,"
+                " started_utc, finished_utc, available_bytes, error) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (local_date, check_time, planned_utc, started_utc, finished_utc,
+                 available_bytes, error),
+            )
+            self.conn.commit()
 
     def get_result(self, local_date: str):
-        row = self.conn.execute(
-            "SELECT * FROM results WHERE local_date=?", (local_date,)
-        ).fetchone()
-        return dict(row) if row else None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM results WHERE local_date=?", (local_date,)
+            ).fetchone()
+            return dict(row) if row else None
 
     def list_recent_results(self, limit: int = 14):
-        rows = self.conn.execute(
-            "SELECT * FROM results ORDER BY local_date DESC LIMIT ?", (limit,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM results ORDER BY local_date DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---- trial writes（上线前写盘验证）----------------------------------
+    def start_trial_write(self, started_utc: str) -> int:
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO trial_writes(status, started_utc) VALUES('running', ?)",
+                (started_utc,),
+            )
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def finish_trial_write(self, run_id: int, *, status: str,
+                           finished_utc: str, bytes: Optional[int],
+                           duration_seconds: Optional[float],
+                           failed_step: Optional[str],
+                           error: Optional[str],
+                           cleanup_error: Optional[str]) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE trial_writes SET status=?, finished_utc=?, bytes=?,"
+                " duration_seconds=?, failed_step=?, error=?, cleanup_error=?"
+                " WHERE id=?",
+                (status, finished_utc, bytes, duration_seconds, failed_step,
+                 error, cleanup_error, run_id),
+            )
+            self.conn.commit()
+
+    def mark_trial_writes_interrupted(self, finished_utc: str) -> int:
+        """重启时把上次进程遗留的 running 记录标成 interrupted。"""
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE trial_writes SET status='interrupted', finished_utc=?,"
+                " error=COALESCE(error, '进程重启时试写仍在进行')"
+                " WHERE status='running'",
+                (finished_utc,),
+            )
+            self.conn.commit()
+            return int(cur.rowcount)
+
+    def list_recent_trial_writes(self, limit: int = 10):
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM trial_writes ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_last_trial_write(self):
+        rows = self.list_recent_trial_writes(limit=1)
+        return rows[0] if rows else None
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
